@@ -26,6 +26,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/Kylin010/ShieOrange/main/set
 2. **你的纯数字 User ID（`OWNER_IDS`，注意不是 `@用户名`）**：私聊 `@userinfobot` 或 `@MissRose_bot` 发 `/id` 即可复制。
    * *(可选 · 防陌生人拉群)* 拉进自己群后，可在 `@BotFather` 发 `/setjoingroups` → `Disable`。
 
+> **CAS 全球黑库为可选功能**，需要单独配置 Combot 密钥 `CAS_API_KEY`。只打开群内开关或填写 AI 密钥，机器人仍会跳过 CAS 查询。AI 审核和本地防护不受影响。[查看配置和验证方法](#可选的-cas-黑库)
+
 ### 跟着向导 30 秒跑起来
 1. **自动配置与建站**：向导自动拉取代码，隐藏回显输入 **Bot Token**（自动反查并打印 `https://t.me/<username>` 直达链接）与 **超管 ID**，可选一键把机器人换上**神盾橘官方头像、名称与简介**，以 `600` 权限生成 `.env`、注册全局终端命令 **`shieorange`** 并构建启动 Docker 容器。
 2. **配置 AI 接口与 API Key（随时热更新，不填也能跑）**：
@@ -86,9 +88,22 @@ docker compose up -d --build --force-recreate
 
 ### 可选的 CAS 黑库
 
-[CAS 官方 API](https://cas.chat/api/) 要求每次请求使用 Combot 密钥。在 Combot 账户的 Settings 生成密钥，将其写入服务器的 `.env` 中的 `CAS_API_KEY`，再执行 `docker compose up -d --no-deps shieorange` 让容器重新加载环境。不要把密钥提交到 Git 或发到群里。
+[CAS 官方 API](https://cas.chat/api/) 要求每次查询都携带 Combot 密钥。缺少密钥时，旧版可能显示开关已开启，实际请求却返回 `401 API key required`。新版会显示“未配置 CAS_API_KEY，已暂停”，并跳过请求。
 
-未配置密钥时跳过 CAS，AI 和本地防护独立运行。私聊 `/start` 和群内 `/config` 分别显示服务状态、最近成功时间和今日请求结果。命中缓存和暂停期间跳过的查询不计入成功或失败。鉴权失败会暂停 6 小时，临时错误或重定向会暂停 2 分钟。修正密钥并重新创建容器后可立即重试。
+1. 用 Telegram 登录 [Combot](https://combot.org/)，在 **Settings → API key** 中复制密钥。若尚未生成，点击 **Reset API key** 创建。请勿将密钥发到群里或提交到 Git。
+2. 在服务器安装目录的 `.env` 中设置 `CAS_API_KEY=你的Combot密钥`，执行 `docker compose up -d --no-deps shieorange` 重新加载配置。
+3. 在群内用 `/config` 确认 CAS 开关已开启。等新成员入群或首次发言触发查询后，再打开 `/config` 查看本群结果。主人也可私聊 `/start` 查看所有群的汇总。
+
+**如何确认 CAS 查询成功？** 看“今日 CAS 请求”的成功次数和“上次成功”时间。群开关只表示允许查询，封禁数只反映处置结果。
+
+| 面板显示 | 含义 |
+| --- | --- |
+| 已配置，等待首次查询 | 当前进程还没收到有效查询结果，密钥是否可用仍待确认。 |
+| 请求成功，CAS 封禁为 0 | 查询已成功，可能没有命中黑库。AI 或其他规则也能独立触发封禁。 |
+| HTTP 401 / 403 | 鉴权失败，暂停 6 小时。核对密钥和权限，修正配置并重新创建容器后可立即重试。 |
+| HTTP 302 或临时网络错误 | 暂停 2 分钟，之后由下一次查询触发重试。 |
+
+命中缓存、未配置密钥或暂停期间跳过的查询不计入成功或失败。旧版没有记录查询成功次数，仅凭历史 CAS 封禁数为 0 无法判断过去是否成功查询过。
 
 ### Telegram 私聊一键更新
 
