@@ -96,7 +96,7 @@ def build_start_dashboard(
         vision_line = "✅ 支持多模态识图（图片/贴纸/二维码自动开启）"
     else:
         model_display = f"{engine.llm.model}（Key: {mask_api_key(engine.llm.api_key)}）"
-        vision_line = "⚠️ 当前模型不支持识图，已自动降级为纯文本+伪装解析模式"
+        vision_line = "⚠️ 识图自检未通过，使用纯文本审核" if engine.llm.text_ready else "⚠️ 文本自检未通过，未启用识图"
 
     groups_all = [g for g in engine.storage.list_groups() if engine.is_group_allowed(g.chat_id)]
     groups_on = sum(1 for g in groups_all if g.enabled)
@@ -117,6 +117,8 @@ def build_start_dashboard(
         f"• 拉群权限：{join_guard_line}\n"
         f"• 当前引擎：{model_display}\n"
         f"• 识图能力：{vision_line}\n"
+        f"• CAS 黑库：{engine.cas.status()}\n"
+        f"• 今日 CAS 请求：成功 {td['cas_successes']} / 失败 {td['cas_errors']}\n"
         f"• 你的用户 ID：{user_id}\n\n"
         f"📖 极简用法：\n"
         f"1. 点下方按钮可随时免命令行填写/更换 AI 接口、模型与 API Key（热生效）\n"
@@ -423,8 +425,8 @@ def build_panel_view(engine: GuardEngine, gs: GroupSettings) -> tuple[str, Inlin
         vision_btn = f"🖼 图片/贴纸识图：{'开启' if gs.vision_enabled else '关闭'}"
     else:
         model_line = f"{engine.llm.model}（本地关键词：{'开' if gs.local_rules_enabled else '关'}）"
-        vision_status = "⚠️ 当前模型不支持多模态（已自动降级为纯文本+伪装解析）"
-        vision_btn = "🖼 识图：模型不支持（点此重检）"
+        vision_status = "⚠️ 识图自检未通过，使用纯文本审核" if engine.llm.text_ready else "⚠️ 文本自检未通过，未启用识图"
+        vision_btn = "🖼 识图：自检未通过（点此重检）"
 
     raid_rem = int(max(0, gs.antiraid_until - now) // 60)
     raid_btn = f"🚨 反炸群：剩余{raid_rem}分（点关）" if raid_rem > 0 else "🚨 一键反炸群 (1h)"
@@ -444,6 +446,8 @@ def build_panel_view(engine: GuardEngine, gs: GroupSettings) -> tuple[str, Inlin
         f"• 运行状态：{mode_str}\n"
         f"• 当前引擎：{model_line}\n"
         f"• 多模态识图：{vision_status}\n"
+        f"• CAS 黑库：{engine.cas.status() if gs.cas_enabled else '本群关闭'}\n"
+        f"• 本群今日 CAS 请求：成功 {m['cas_successes']} / 失败 {m['cas_errors']}\n"
         f"• 封禁阈值：{gs.spam_score} 分 | 灰区禁言：{'开' if gs.gray_zone_mute else '关'} | 白名单：{trusted} 人\n"
         f"• 群主题：{topic_line}\n"
         f"• 审计日志：{log_status}\n"
@@ -475,7 +479,7 @@ def build_panel_view(engine: GuardEngine, gs: GroupSettings) -> tuple[str, Inlin
                     callback_data=f"cfg:gray:{cid}",
                 ),
                 InlineKeyboardButton(
-                    f"🌐 CAS黑库：{'开' if gs.cas_enabled else '关'}",
+                    f"🌐 CAS 黑库开关：{'开' if gs.cas_enabled else '关'}",
                     callback_data=f"cfg:cas:{cid}",
                 ),
             ],
@@ -2071,7 +2075,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif action == "vision":
         if not engine.llm.is_configured:
             await query.answer(
-                "当前处于纯本地基础防护模式（未填写 AI_API_KEY）。基础反垃圾规则、CAS、防刷屏、木马拦截与入群验证均正常工作；填入多模态模型 API Key 后即可开启识图。",
+                "当前处于纯本地基础防护模式（未填写 AI_API_KEY）。基础反垃圾规则、防刷屏、木马拦截与入群验证仍可用；填入多模态模型 API Key 后即可开启识图。",
                 show_alert=True,
             )
             return
@@ -2091,7 +2095,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif action == "cas":
         gs.cas_enabled = not gs.cas_enabled
         engine.storage.save_group(gs)
-        toast = f"CAS 全球黑库已{'开启' if gs.cas_enabled else '关闭'}"
+        toast = f"CAS 黑库：{engine.cas.status()}" if gs.cas_enabled else "本群 CAS 黑库已关闭"
     elif action == "captcha":
         gs.join_captcha = not gs.join_captcha
         engine.storage.save_group(gs)

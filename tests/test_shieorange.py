@@ -555,14 +555,14 @@ class TestSecurityReviewRegressions(unittest.TestCase):
             db.conn.close()
 
     def test_14_cas_429_uses_short_error_cache_not_24h(self) -> None:
-        cas = CASChecker(ttl_seconds=86400, error_ttl_seconds=60)
+        cas = CASChecker(api_key='test', ttl_seconds=86400, error_ttl_seconds=60)
         resp_429 = SimpleNamespace(status_code=429, json=lambda: {})
         resp_banned = SimpleNamespace(status_code=200, json=lambda: {"ok": True})
         mock_get = AsyncMock(side_effect=[resp_429, resp_banned])
         cas._client = SimpleNamespace(is_closed=False, get=mock_get)
 
         self.assertFalse(asyncio.run(cas.is_banned(12345, now=1000.0)))
-        # Still inside 60s error cooldown -> cached False
+        # Still inside 60s error cooldown -> no network call
         self.assertFalse(asyncio.run(cas.is_banned(12345, now=1030.0)))
         # After 60s cooldown expires -> re-queries and catches banned user!
         self.assertTrue(asyncio.run(cas.is_banned(12345, now=1070.0)))
@@ -2515,7 +2515,7 @@ class TestSecurityReviewRegressions(unittest.TestCase):
                 self.assertFalse(raw_vs["sticker"]["has_thumbnail"])
 
                 # 4. CAS 401 circuit breaker: hits API once, pauses subsequent calls
-                cas = CASChecker(auth_cooldown_seconds=3600)
+                cas = CASChecker(api_key='test', auth_cooldown_seconds=3600)
                 mock_http = SimpleNamespace(
                     is_closed=False,
                     get=AsyncMock(return_value=SimpleNamespace(status_code=401, json=lambda: {"ok": False})),
@@ -2853,6 +2853,7 @@ class TestFirstMessageReview(unittest.IsolatedAsyncioTestCase):
             get_chat_administrators=AsyncMock(return_value=[]),
             get_chat=AsyncMock(return_value=SimpleNamespace(photo=None, bio="", personal_chat=None)),
             delete_message=AsyncMock(),
+            send_message=AsyncMock(),
             ban_chat_member=AsyncMock(),
         )
         ctx = SimpleNamespace(bot=bot)
@@ -2937,6 +2938,8 @@ class TestCoreFeatures(unittest.TestCase):
 
         async def fake_create(**kwargs):
             captured.append(kwargs["messages"])
+            if isinstance(kwargs["messages"][-1]["content"], list):
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="orange"))])
             return ok_resp
 
         client.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from telegram import (
     BotCommand,
@@ -14,10 +15,13 @@ from telegram import (
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
+    ExtBot,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -43,10 +47,40 @@ from .panel import (
 from .storage import Storage
 
 
+class PollingBot(ExtBot):
+    """Emit a readiness signal only when Telegram actually returns a polling response."""
+    __slots__ = ("_confirmed",)
+
+    def __init__(self, token: str):
+        super().__init__(token=token)
+        self._confirmed = False
+
+    async def get_updates(self, *args, **kwargs):
+        updates = await super().get_updates(*args, **kwargs)
+        if not self._confirmed:
+            self._confirmed = True
+            logging.getLogger("shieorange.polling").info("Telegram polling confirmed")
+        return updates
+
+
+async def _skip_stale_actions(update: Update, context) -> None:
+    """Keep queued group speech, but don't execute old commands or start obsolete join challenges."""
+    cutoff = context.application.bot_data["startup_time"] - 300
+    event = update.chat_member or update.my_chat_member
+    if event and event.date.timestamp() < cutoff:
+        raise ApplicationHandlerStop
+    msg = update.message
+    if msg and msg.date.timestamp() < cutoff and (
+        msg.chat.type == "private" or filters.COMMAND.check_update(update)
+    ):
+        raise ApplicationHandlerStop
+
+
 async def _post_init(app: Application) -> None:
     engine: GuardEngine = app.bot_data["engine"]
     logger = logging.getLogger("shieorange")
 
+    interrupted = engine.storage.mark_interrupted_reviews()
     # Restore any pending join captchas & scheduled message auto-deletes from before a restart
     await engine.captcha.restore_pending(app.bot)
     await engine.restore_pending_deletes(app.bot)
@@ -85,7 +119,7 @@ async def _post_init(app: Application) -> None:
     if not engine.llm.is_configured:
         logger.info(
             "🛡 未配置 AI_API_KEY，神盾橘已以【基础硬防模式】启动"
-            "（CAS/限流防刷屏/木马拦截/入群验证/反炸群均正常运行；本地关键词规则默认关闭，可在群内 /config 按需开启或配置 AI 接口）"
+            "（限流防刷屏/木马拦截/入群验证/反炸群均正常运行；本地关键词规则默认关闭，可在群内 /config 按需开启或配置 AI 接口）"
         )
         report = await engine.llm.probe_capabilities()
     else:
@@ -121,7 +155,7 @@ async def _post_init(app: Application) -> None:
                 f"🍊🛡 {__app_name_cn__} ({__app_name__}) v{__version__} 已启动\n"
                 f"{bot_link_line}"
                 f"• 运行引擎：🛡 基础硬防模式（未配置有效 AI 接口）\n"
-                f"• 已启用能力：CAS 黑库、分层限流防刷屏、木马安装包拦截、外联卡片拦截、入群验证、一键反炸群、群友举报\n"
+                f"• 已启用能力：分层限流防刷屏、木马安装包拦截、外联卡片拦截、入群验证、一键反炸群、群友举报\n"
                 f"• 本地关键词规则：默认关闭（避免多义词误杀；如需无 AI 关键词拦截可在群内 /config 点开）"
                 f"{warn_line}\n"
                 f"• 提示：随时发送 /start 可点按钮配置 AI 接口或一键更换神盾橘头像/名称/简介"
@@ -139,6 +173,9 @@ async def _post_init(app: Application) -> None:
                 f"• 文本连通：{'✅ 正常' if report.text_ok else '⚠️ 失败（故障期间仅保基础硬防，不触发关键词误封）— ' + report.text_detail}\n"
                 f"• 识图能力：{vision_msg}"
             )
+        startup_text += f"\n• CAS 黑库：{engine.cas.status()}"
+        if interrupted:
+            startup_text += f"\n⚠️ 上次中断了 {interrupted} 条首句审核，请查看数据库中的 interrupted 记录。"
         for oid in owners:
             try:
                 await app.bot.send_message(oid, startup_text)
@@ -170,6 +207,7 @@ def main() -> None:
         level=cfg.log_level,
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("shieorange.polling").setLevel(logging.INFO)
     logger = logging.getLogger("shieorange")
 
     storage = Storage(cfg.db_path)
@@ -184,13 +222,15 @@ def main() -> None:
 
     app = (
         Application.builder()
-        .token(cfg.telegram_bot_token)
-        .concurrent_updates(32)
+        .bot(PollingBot(cfg.telegram_bot_token))
+        .concurrent_updates(engine.order)
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
         .build()
     )
     app.bot_data["engine"] = engine
+    app.bot_data["startup_time"] = time.time()
+    app.add_handler(TypeHandler(Update, _skip_stale_actions), group=-1)
 
     # Group 0: Commands & Callbacks & Membership/Service events
     app.add_handler(CommandHandler("start", cmd_start_private, filters=filters.ChatType.PRIVATE), group=0)
@@ -248,7 +288,7 @@ def main() -> None:
             Update.CHAT_MEMBER,
             Update.MY_CHAT_MEMBER,
         ],
-        drop_pending_updates=True,
+        drop_pending_updates=False,
     )
 
 

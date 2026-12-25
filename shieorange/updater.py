@@ -106,6 +106,7 @@ def backup_database(state_dir: Path) -> None:
 
 def wait_for_polling(expected_image: str) -> None:
     deadline = time.monotonic() + 120
+    confirmed_start = None
     while time.monotonic() < deadline:
         status, image, restarts, started = command(
             "docker", "inspect", "--format",
@@ -116,8 +117,16 @@ def wait_for_polling(expected_image: str) -> None:
             log = command(
                 "docker", "logs", "--since", started, "shieorange", timeout=10, include_stderr=True
             )
-            if "telegram.ext.Application: Application started" in log:
-                return
+            if any(f"telegram.ext.Application: {state}" in log for state in (
+                "Application is stopping", "Application.stop() complete", "Application stopped"
+            )):
+                raise RuntimeError("Telegram application stopped during startup")
+            if "shieorange.polling: Telegram polling confirmed" in log:
+                if confirmed_start == started:
+                    return
+                confirmed_start = started
+        else:
+            confirmed_start = None
         time.sleep(2)
     raise RuntimeError("Telegram polling did not start")
 

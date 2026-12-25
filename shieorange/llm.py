@@ -279,7 +279,7 @@ class UniversalAIClient:
         else:
             self.is_configured = bool(self.api_key and self.model and valid_url)
             self.client = (
-                AsyncOpenAI(api_key=self.api_key, base_url=valid_url)
+                AsyncOpenAI(api_key=self.api_key, base_url=valid_url, max_retries=0)
                 if self.is_configured
                 else None
             )
@@ -346,17 +346,17 @@ class UniversalAIClient:
         try:
             resp = await client.chat.completions.create(
                 model=model,
-                messages=[{"role": "user", "content": "Reply with OK"}],
+                messages=[{"role": "user", "content": 'Return only JSON: {"state":0,"spam_score":10}'}],
                 timeout=self.timeout,
             )
             content = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+            if parse_verdict_json(content)[:2] != (False, 10):
+                raise ValueError("模型未按要求返回测试结果")
             text_ok = True
-            text_detail = f"连接正常（响应: {content[:30] or 'OK'}）"
+            text_detail = "连接正常，审核 JSON 解析通过"
         except Exception as exc:
             text_ok = False
             text_detail = f"文本模型测试失败: {format_safe_llm_error(exc)}"
-
-        self.text_ready = text_ok
 
         vision_ok = False
         vision_detail = ""
@@ -365,31 +365,35 @@ class UniversalAIClient:
         else:
             probe_img = _make_probe_jpeg_data_url()
             try:
-                await client.chat.completions.create(
+                resp = await client.chat.completions.create(
                     model=model,
                     messages=[
                         {
                             "role": "user",
                             "content": [
-                                {"type": "text", "text": "Reply with OK if you can see this image."},
+                                {"type": "text", "text": "Name the dominant color in the image. Reply with one English word."},
                                 {"type": "image_url", "image_url": {"url": probe_img}},
                             ],
                         }
                     ],
                     timeout=self.timeout,
                 )
+                color = (resp.choices[0].message.content or "").strip() if resp.choices else ""
+                if color.casefold().strip(" .!。") not in {"orange", "橙色", "橘色"}:
+                    raise ValueError("图片颜色校验未通过")
                 vision_ok = True
                 vision_detail = f"模型 {model} 支持多模态识图，图片/贴纸/二维码广告检测已自动开启"
             except Exception as exc:
                 vision_ok = False
                 err_short = format_safe_llm_error(exc)
                 vision_detail = (
-                    f"模型 {model} 不支持图片识别（{err_short}），"
+                    f"模型 {model} 图片自检未通过（{err_short}），"
                     "已自动降级为纯文本+隐形链接+编辑+防刷屏模式正常运行"
                 )
 
         # Only write back probe results if config wasn't replaced concurrently
         if self.client is client and self.model == model:
+            self.text_ready = text_ok
             self.vision_supported = vision_ok
             self.vision_note = vision_detail
         return ProbeReport(
@@ -429,9 +433,9 @@ class UniversalAIClient:
 
         async with self.sem:
             try:
-                raw, usage_tuple = await self._call_with_retry(messages)
+                decision, usage_tuple = await self._call_with_retry(messages)
             except Exception as exc:
-                if use_vision:
+                if use_vision and getattr(exc, "status_code", None) not in {401, 402, 403, 429}:
                     logger.warning(
                         "多模态识图调用失败（%s），自动降级为纯文本审核本次消息",
                         format_safe_llm_error(exc),
@@ -441,11 +445,11 @@ class UniversalAIClient:
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": full_user_text},
                     ]
-                    raw, usage_tuple = await self._call_with_retry(fallback_messages)
+                    decision, usage_tuple = await self._call_with_retry(fallback_messages, retries=0)
                 else:
                     raise
 
-        is_spam, score, reason = parse_verdict_json(raw)
+        is_spam, score, reason = decision
         p_tok, c_tok, hit_tok = usage_tuple
         return SpamVerdict(
             is_spam=is_spam,
@@ -459,7 +463,7 @@ class UniversalAIClient:
 
     async def _call_with_retry(
         self, messages: list[dict[str, Any]], retries: int = 1
-    ) -> tuple[str, tuple[int, int, int]]:
+    ) -> tuple[tuple[bool, int, str], tuple[int, int, int]]:
         client = self.client
         model = self.model
         if client is None or not model:
@@ -473,8 +477,13 @@ class UniversalAIClient:
                     timeout=self.timeout,
                 )
                 content = (resp.choices[0].message.content or "") if resp.choices else ""
-                return content, _extract_usage(resp)
+                # Parse inside the retry boundary so an empty/malformed reply retries
+                # the same immutable input, never a subsequent message from the user.
+                return parse_verdict_json(content), _extract_usage(resp)
             except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                if isinstance(status, int) and 400 <= status < 500 and status != 408:
+                    raise
                 last_err = exc
                 if attempt < retries:
                     await asyncio.sleep(0.5 * (attempt + 1))
